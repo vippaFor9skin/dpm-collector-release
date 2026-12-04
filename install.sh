@@ -1292,6 +1292,17 @@ try {
   console.error('❌ 無法讀取 config/device-identities.json:', e.message);
   process.exit(1);
 }
+if (ident && typeof ident === 'object' && !Array.isArray(ident)) {
+  const legacyPort = String(process.env.SERIAL_PORT || '/dev/ttyAS4').trim() || '/dev/ttyAS4';
+  ident = Object.entries(ident).map(([k, v]) => {
+    const row = v && typeof v === 'object' ? v : {};
+    return {
+      slave_id: row.slave_id != null ? row.slave_id : (row.slaveId != null ? row.slaveId : k),
+      serial_port: row.serial_port || row.serialPort || legacyPort,
+      guid: row.guid || '',
+    };
+  });
+}
 if (!Array.isArray(ident)) {
   console.error('❌ config/device-identities.json 必須是 JSON 陣列格式');
   process.exit(1);
@@ -1436,6 +1447,7 @@ main() {
     ensure_serial_port_config "$INSTALL_DIR/.env"
     validate_runtime_config "$INSTALL_DIR"
     ensure_service_user
+    install_systemd_unit
     install_remote_update_privileges
     fix_permissions
     log_section "服務"
