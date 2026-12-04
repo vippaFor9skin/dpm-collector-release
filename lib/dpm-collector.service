@@ -12,6 +12,10 @@ EnvironmentFile=/opt/dpm-collector/.env
 ExecStart=/usr/bin/node /opt/dpm-collector/index.js
 Restart=always
 RestartSec=5
+# 遠端指令（update/restart/set_env）與 install.sh 都由本服務子行程 spawned 後呼叫 systemctl restart；
+# 預設 KillMode=control-group 會把 stop 的 SIGTERM/SIGKILL 送給整個 cgroup，連 restart 本身一起殺掉，
+# 造成「停得了、拉不起來」。只殺主行程（node）即可，子行程靠 restart 流程收尾。
+KillMode=process
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=dpm-collector
