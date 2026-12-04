@@ -104,12 +104,14 @@ process.stdout.write(JSON.stringify(obj));
 ' "$phase" "$detail" "$gid" "$cmd_name" "$rid" "$version" "$now" 2>/dev/null || true
 }
 
-# 重啟類指令：先把最終 ok 落盤，腳本隨即被 restart 殺掉，
-# 改由重啟後的新行程在 MQTT 連上時補發（見 remoteUpdate.flushPendingRemoteStatus）
+# 重啟類指令：先把最終狀態落盤，腳本隨即被 restart 截斷（或 mosquitto_pub 不存在而無法自行發），
+# 改由重啟後的新行程在每個 MQTT 目標連上時補發（見 remoteUpdate.flushPendingRemoteStatus）
+#   $1 detail；$2 phase（預設 ok；update 失敗時給 error）
 write_pending_status() {
   local detail="$1"
+  local phase="${2:-ok}"
   local payload
-  payload="$(status_payload "ok" "$detail")"
+  payload="$(status_payload "$phase" "$detail")"
   [[ -n "$payload" ]] || return 0
   mkdir -p "$(dirname "$PENDING_STATUS_FILE")" 2>/dev/null || return 0
   printf '%s' "$payload" >"$PENDING_STATUS_FILE" 2>/dev/null || return 0
@@ -182,8 +184,16 @@ cmd_update() {
   local ctl="$INSTALL_DIR/dpm-ctl.sh"
   [[ -x "$ctl" || -f "$ctl" ]] || die "找不到 $ctl"
   publish_status "started" "git pull + install.sh"
+  # update 的最終 ok 不能靠本腳本發：install.sh 會 stop／restart 服務，且 publish_status
+  # 依賴 mosquitto_pub 與舊式單一 MQTT_URL，雙目標（正式機＋測試機）現場根本發不出去。
+  # 先把 ok 落盤，install.sh 重啟服務後由新行程在每個 MQTT 目標連上時補發。
+  write_pending_status "update finished"
   if ! DPM_NONINTERACTIVE=1 bash "$ctl" update; then
+    # 失敗：改寫成 error 落盤，並把（可能已被 install.sh 停掉的）服務拉起來，
+    # 讓新行程把失敗回報出去，也避免閘道停在停機狀態。
+    write_pending_status "dpm-ctl update failed" "error"
     publish_status "error" "dpm-ctl update failed"
+    systemctl start "$SERVICE_NAME" 2>/dev/null || true
     die "dpm-ctl update 失敗"
   fi
   publish_status "ok" "update finished"
