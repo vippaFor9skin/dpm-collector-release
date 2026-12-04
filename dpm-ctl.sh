@@ -129,7 +129,6 @@ cmd_check_config() {
     fi
   }
 
-  check_nonempty SERIAL_PORT
   check_nonempty MODBUS_SLAVE_IDS
   check_nonempty GATEWAY_ID
 
@@ -174,32 +173,54 @@ setTimeout(() => { console.error('❌ MQTT 連線逾時'); process.exit(1); }, 1
 "
 }
 
-# 讀取第一個 MODBUS_SLAVE_IDS 的 holding register 40001（2 words）做連線抽測。
+# 依 device-identities.json（或 .env 第一站）抽測 Modbus 讀取（0-based offset，支援多埠與 CPM／DPM）。
 cmd_test_modbus() {
   require_install_dir
   cd "$INSTALL_DIR"
   node -e "
 require('dotenv').config({ path: '.env' });
+const fs = require('fs');
 const ModbusRTU = require('modbus-serial');
-const port = process.env.SERIAL_PORT || '/dev/ttyAS4';
+const defaultPort = '/dev/ttyAS4';
 const baud = parseInt(process.env.MODBUS_BAUD_RATE || '9600', 10);
-const slaveRaw = (process.env.MODBUS_SLAVE_IDS || '1').split(',')[0].trim();
-const slaveId = parseInt(slaveRaw, 10);
-const client = new ModbusRTU();
-(async () => {
-  try {
-    await client.connectRTUBuffered(port, { baudRate: baud, dataBits: 8, stopBits: 2, parity: 'none' });
-    client.setID(slaveId);
-    client.setTimeout(parseInt(process.env.MODBUS_TIMEOUT_MS || '1000', 10));
-    const data = await client.readHoldingRegisters(40001, 2);
-    console.log('✅ Modbus 讀取成功 slave=' + slaveId + ' port=' + port + ' regs=' + JSON.stringify(data.data));
-    await client.close();
-    process.exit(0);
-  } catch (e) {
-    console.error('❌ Modbus 錯誤:', e.message);
-    try { await client.close(); } catch (_) {}
-    process.exit(1);
+const stopBits = parseInt(process.env.MODBUS_STOP_BITS || '2', 10);
+const parity = process.env.MODBUS_PARITY || 'none';
+const timeout = parseInt(process.env.MODBUS_TIMEOUT_MS || '1500', 10);
+const model = String(process.env.METER_MODEL || 'dpm-da530').toLowerCase();
+const readOffset = model.includes('cpm') ? 304 : 322; // CPM 頻率 0x0130(304)；DPM 頻率 40323→322
+const readCount = model.includes('cpm') ? 1 : 2;
+let targets = [];
+try {
+  const ident = JSON.parse(fs.readFileSync('config/device-identities.json', 'utf8'));
+  if (Array.isArray(ident)) {
+    targets = ident.map((r) => ({
+      port: String(r.serial_port || r.serialPort || defaultPort).trim(),
+      slaveId: Number(r.slave_id != null ? r.slave_id : r.slaveId),
+    })).filter((t) => t.port && Number.isInteger(t.slaveId));
   }
+} catch (_) {}
+if (!targets.length) {
+  const slaveRaw = (process.env.MODBUS_SLAVE_IDS || '1').split(',')[0].trim();
+  targets = [{ port: defaultPort, slaveId: parseInt(slaveRaw, 10) || 1 }];
+}
+(async () => {
+  let failed = 0;
+  for (const t of targets) {
+    const client = new ModbusRTU();
+    try {
+      await client.connectRTUBuffered(t.port, { baudRate: baud, dataBits: 8, stopBits, parity });
+      client.setID(t.slaveId);
+      client.setTimeout(timeout);
+      const data = await client.readHoldingRegisters(readOffset, readCount);
+      console.log('✅ Modbus 讀取成功 port=' + t.port + ' slave=' + t.slaveId + ' regs=' + JSON.stringify(data.data));
+      await client.close();
+    } catch (e) {
+      failed += 1;
+      console.error('❌ Modbus 錯誤 port=' + t.port + ' slave=' + t.slaveId + ':', e.message);
+      try { await client.close(); } catch (_) {}
+    }
+  }
+  process.exit(failed ? 1 : 0);
 })();
 "
 }

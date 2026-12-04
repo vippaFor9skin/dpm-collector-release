@@ -43,8 +43,7 @@ DEFAULT_MQTT_PASSWORD="${DEFAULT_MQTT_PASSWORD:-}"
 DEFAULT_POLL_INTERVAL_MS="${DEFAULT_POLL_INTERVAL_MS:-60000}"
 DEFAULT_SQLITE_RETENTION_HOURS="${DEFAULT_SQLITE_RETENTION_HOURS:-168}"
 DEFAULT_MONITOR_ONLY="${DEFAULT_MONITOR_ONLY:-0}"
-DEFAULT_SERIAL_PORT="${DEFAULT_SERIAL_PORT:-/dev/ttyAS4}"
-MAX_MODBUS_DEVICES="${MAX_MODBUS_DEVICES:-5}"
+MAX_MODBUS_DEVICES="${MAX_MODBUS_DEVICES:-4}"
 
 # 判斷「腳本所在目錄」對應的套件根目錄（支援就地 git clone／開發樹安裝）。
 # 客戶倉：install.sh 在根目錄；開發樹：scripts/gateway/install.sh（上兩層為專案根）。
@@ -432,7 +431,7 @@ prompt_yes_no() {
   [[ "$ans" =~ ^[Yy] ]]
 }
 
-# 閘道統一電表型號（同一 SERIAL_PORT 不可混接）。
+# 閘道統一電表型號（不可混接）。
 # 回傳：dpm-da530 或 cpm-12d（通訊一律 9600 8N2，僅暫存器 map 不同）
 prompt_meter_model() {
   local choice
@@ -565,6 +564,9 @@ serial_port_desc() {
   base="$(basename "$dev")"
   case "$base" in
     ttyAS4) printf '%s' "BL118 Pin 1 / Pin 2（現場實測）" ;;
+    ttyAS5) printf '%s' "BL118 Pin 3 / Pin 4（現場實測）" ;;
+    ttyAS2) printf '%s' "BL118 Pin 5 / Pin 6（現場實測）" ;;
+    ttyAS3) printf '%s' "BL118 Pin 7 / Pin 8（現場實測）" ;;
     ttyS1) printf '%s' "板載 RS485（依機型）" ;;
     ttyS2) printf '%s' "板載 RS485-2（485A-2 / 485B-2）" ;;
     ttyS3) printf '%s' "板載 RS485-3" ;;
@@ -579,7 +581,7 @@ serial_port_desc() {
 
 prompt_serial_port() {
   local -a ports=()
-  local line i choice desc manual_idx default_choice default_manual="$DEFAULT_SERIAL_PORT"
+  local line i choice desc manual_idx default_choice default_manual="/dev/ttyAS4"
 
   while IFS= read -r line; do
     [[ -n "$line" ]] && ports+=("$line")
@@ -636,35 +638,10 @@ prompt_serial_port() {
 
 ensure_serial_port_config() {
   local env_file="$1"
-  local configured baud selected
+  # 序列埠已改由 config/device-identities.json 的 serial_port 逐台指定；
+  # 此函式保留以維持更新流程相容，改為驗證各埠可用性由 validate_runtime_config 負責。
   [[ -f "$env_file" ]] || return
-
-  # shellcheck disable=SC1090
-  set -a
-  # shellcheck source=/dev/null
-  source "$env_file"
-  set +a
-  configured="${SERIAL_PORT:-$DEFAULT_SERIAL_PORT}"
-  baud="${MODBUS_BAUD_RATE:-9600}"
-  if serial_port_usable "$configured" "$baud"; then
-    log "RS-485 序列埠已驗證：$configured（${baud} baud）"
-    return
-  fi
-
-  log "⚠️  既有 SERIAL_PORT=$configured 無法由核心設定 ${baud} baud，請重新選擇板載 RS-485"
-  if [[ "${DPM_NONINTERACTIVE:-0}" == "1" ]]; then
-    die "非互動模式：SERIAL_PORT=$configured 無法使用，請修正後重試"
-  fi
-  selected="$(prompt_serial_port)"
-  validate_serial_port_or_die "$selected" "$baud"
-  if grep -q '^SERIAL_PORT=' "$env_file"; then
-    sed -i "s|^SERIAL_PORT=.*|SERIAL_PORT=$selected|" "$env_file"
-  else
-    printf '\nSERIAL_PORT=%s\n' "$selected" >> "$env_file"
-  fi
-  SERIAL_PORT="$selected"
-  export SERIAL_PORT
-  log "✅ 已更新 $env_file：SERIAL_PORT=$selected"
+  return 0
 }
 
 # 寫入含中文備註的 .env（欄位說明對照開發倉 .env.example）。
@@ -707,20 +684,20 @@ write_env_file_content() {
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
-# 電表型號（閘道統一；同一 SERIAL_PORT 不可混接）
+# 電表型號（閘道統一；不可混接）
 # dpm-da530｜cpm-12d（別名 dpm-da510 → 同 dpm map）
 # ---------------------------------------------------------------------------
 METER_MODEL=$meter_model
 
 # ---------------------------------------------------------------------------
-# 序列埠（BL118 現場實測：Pin 1 / Pin 2 → /dev/ttyAS4）
+# RS-485 通訊參數（Pin 1/2→/dev/ttyAS4、Pin 3/4→/dev/ttyAS5、Pin 5/6→/dev/ttyAS2、Pin 7/8→/dev/ttyAS3）
+# 每台的序列埠以 config/device-identities.json 的 serial_port 為準
 # ---------------------------------------------------------------------------
-SERIAL_PORT=$serial_port
 MODBUS_BAUD_RATE=$baud_rate
 MODBUS_DATA_BITS=8
 MODBUS_STOP_BITS=$stop_bits
 MODBUS_PARITY=none
-# 多設備輪詢（最多 5 台，逗號分隔；同一 SERIAL_PORT 串接；須與 config/device-identities.json 的 key 一致）
+# 多設備輪詢（一台閘道最多 4 台；實際各台站號與序列埠以 config/device-identities.json 為準）
 MODBUS_SLAVE_IDS=$slave_ids
 MODBUS_TIMEOUT_MS=1000
 
@@ -739,9 +716,9 @@ MONITOR_ONLY=$monitor_only
 # ---------------------------------------------------------------------------
 MODBUS_FLOAT_SWAP_WORDS=0
 
-# 設備身分對照（JSON；key 為 slave_id）；請先編輯再 install
+# 設備身分對照（JSON 陣列；每筆含 slave_id、serial_port、guid）；請先編輯再 install
 DEVICE_IDENTITIES_FILE=config/device-identities.json
-# 輪詢間隔（毫秒）；BL118 建議 ≥60000（5 台約可撐 7 天本地備援）
+# 輪詢間隔（毫秒）；BL118 建議 ≥60000（4 台約可撐 7 天本地備援）
 POLL_INTERVAL_MS=$poll_ms
 
 # ---------------------------------------------------------------------------
@@ -819,7 +796,7 @@ write_env_file() {
   [[ -n "$gateway_id" ]] || die "GATEWAY_ID 不可為空"
 
   log_section "Modbus"
-  log "電表採 RS-485 串接：同一 SERIAL_PORT 輪詢多站號（最多 ${MAX_MODBUS_DEVICES} 台）"
+  log "電表採 RS-485 每台指定序列埠（最多 ${MAX_MODBUS_DEVICES} 台；實際埠由 device-identities.json 決定）"
   log "同一閘道所有站號須為同一型號（不可 DPM 與 CPM 混接）"
   local meter_model baud_rate stop_bits serial_defs
   meter_model="$(prompt_meter_model)"
@@ -829,8 +806,8 @@ write_env_file() {
   log "已選 ${meter_model}（通訊 ${baud_rate} 8N${stop_bits}，與型號無關）"
   device_count="$(prompt_device_count)"
   slave_ids="$(prompt_slave_ids "$device_count")"
-  serial_port="$(prompt_serial_port)"
-  validate_serial_port_or_die "$serial_port" "$baud_rate"
+  local serial_port="/dev/ttyAS4"
+  log "序列埠依 config/device-identities.json 的 serial_port（預設 Pin 1/2：/dev/ttyAS4）"
 
   log_section "MQTT"
   log "上傳目標：1=正式機(mqtt.9rentec.com) 2=測試機(demo-mqtt.9rentec.com) 3=兩者都傳（預設）"
@@ -884,7 +861,6 @@ env_file_is_complete() {
   set +a
   [[ -n "${GATEWAY_ID:-}" ]] || return 1
   [[ -n "${MODBUS_SLAVE_IDS:-}" ]] || return 1
-  [[ -n "${SERIAL_PORT:-}" ]] || return 1
   return 0
 }
 
@@ -897,7 +873,7 @@ ensure_env_file() {
       log "非互動模式：保留既有 .env"
       return
     fi
-    die "非互動模式需要完整的 .env（GATEWAY_ID、MODBUS_SLAVE_IDS、SERIAL_PORT）。請先由部署精靈寫入設定。"
+    die "非互動模式需要完整的 .env（GATEWAY_ID、MODBUS_SLAVE_IDS）。請先由部署精靈寫入設定。"
   fi
 
   if [[ ! -f "$env_file" ]]; then
@@ -1290,7 +1266,7 @@ is_update_mode() {
 # 啟動服務前以 Node 腳本驗證：slave id 與 device-identities 一致。
 validate_runtime_config() {
   local dest="$1"
-  local serial_port baud_rate
+  local baud_rate
   [[ -f "$dest/index.js" ]] || die "找不到 $dest/index.js"
   [[ -f "$dest/.env" ]] || die "找不到 $dest/.env"
   [[ -f "$dest/config/device-identities.json" ]] || \
@@ -1301,42 +1277,56 @@ validate_runtime_config() {
   # shellcheck source=/dev/null
   source "$dest/.env"
   set +a
-  serial_port="${SERIAL_PORT:-$DEFAULT_SERIAL_PORT}"
   baud_rate="${MODBUS_BAUD_RATE:-9600}"
-  validate_serial_port_or_die "$serial_port" "$baud_rate"
 
-  if ! (
+  local ports_to_check
+  ports_to_check="$(
     cd "$dest"
     node <<'NODE'
 require('dotenv').config({ path: '.env' });
 const fs = require('fs');
-const slaveIds = String(process.env.MODBUS_SLAVE_IDS || '')
-  .split(',')
-  .map((s) => parseInt(s.trim(), 10))
-  .filter((n) => Number.isInteger(n) && n >= 1 && n <= 247);
-let ident = {};
+let ident;
 try {
   ident = JSON.parse(fs.readFileSync('config/device-identities.json', 'utf8'));
 } catch (e) {
   console.error('❌ 無法讀取 config/device-identities.json:', e.message);
   process.exit(1);
 }
-const missing = slaveIds.filter((id) => {
-  const row = ident[String(id)];
-  return !row || !row.guid;
-});
-if (missing.length) {
-  console.error(
-    '❌ MODBUS_SLAVE_IDS 與 device-identities.json 不一致，缺少 SLAVE_ID:',
-    missing.join(',')
-  );
-  console.error('   請編輯 config/device-identities.json，或改 .env 的 MODBUS_SLAVE_IDS');
+if (!Array.isArray(ident)) {
+  console.error('❌ config/device-identities.json 必須是 JSON 陣列格式');
   process.exit(1);
 }
+if (ident.length === 0 || ident.length > 4) {
+  console.error('❌ device-identities.json 陣列須為 1～4 台電表');
+  process.exit(1);
+}
+const ports = new Set();
+const seen = new Set();
+for (const row of ident) {
+  const sid = Number(row && (row.slave_id != null ? row.slave_id : row.slaveId));
+  const port = String((row && (row.serial_port || row.serialPort)) || '').trim();
+  const guid = String((row && row.guid) || '').trim();
+  if (!Number.isInteger(sid) || sid < 1 || sid > 247 || !port || !guid) {
+    console.error('❌ device-identities.json 含無效項目（須含 slave_id、serial_port、guid）');
+    process.exit(1);
+  }
+  const key = `${port}#${sid}`;
+  if (seen.has(key)) {
+    console.error('❌ 同一序列埠站號重複:', key);
+    process.exit(1);
+  }
+  seen.add(key);
+  ports.add(port);
+}
+process.stdout.write([...ports].join('\n'));
 NODE
-  ); then
-    die "設定檢查未通過（見上方訊息）"
-  fi
+  )" || die "設定檢查未通過（見上方訊息）"
+
+  local p
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    validate_serial_port_or_die "$p" "$baud_rate"
+  done <<< "${ports_to_check}"
 }
 
 # 重啟 systemd 服務；失敗時印出最近 journal 供除錯。

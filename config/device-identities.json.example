@@ -1,5 +1,7 @@
-{
-  "1": {
+[
+  {
+    "slave_id": 1,
+    "serial_port": "/dev/ttyAS4",
     "guid": "{7593C12A-D8A4-4E05-98DE-E67FA846DC74}"
   }
-}
+]

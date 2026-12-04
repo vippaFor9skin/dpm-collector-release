@@ -33,6 +33,7 @@ LOCK_FILE="${DPM_REMOTE_LOCK:-/run/dpm-remote-update.lock}"
 REQUEST_ID_FILE="${DPM_REMOTE_REQUEST_ID_FILE:-$INSTALL_DIR/data/remote-request-id}"
 PENDING_CONTENT_FILE="${DPM_REMOTE_PENDING_CONTENT:-$INSTALL_DIR/data/remote-pending-content}"
 LOG_LINES_FILE="${DPM_REMOTE_LOG_LINES_FILE:-$INSTALL_DIR/data/remote-log-lines}"
+PENDING_STATUS_FILE="${DPM_REMOTE_PENDING_STATUS:-$INSTALL_DIR/data/remote-pending-status}"
 REQUEST_ID="${DPM_REMOTE_REQUEST_ID:-}"
 MAX_CONTENT_BYTES="${DPM_REMOTE_MAX_CONTENT_BYTES:-262144}"
 DEFAULT_LOG_LINES=200
@@ -62,6 +63,61 @@ require_root() {
 # ---------------------------------------------------------------------------
 # 盡力把執行階段回報到 gw/status/{gatewayId}
 # ---------------------------------------------------------------------------
+
+# 組 status payload JSON（publish 與重啟前落盤共用，任一缺了就回空）
+status_payload() {
+  local phase="$1"
+  local detail="$2"
+  local env_file="$INSTALL_DIR/.env"
+  [[ -f "$env_file" ]] || return 0
+
+  # shellcheck disable=SC1090
+  set -a
+  # shellcheck source=/dev/null
+  source "$env_file"
+  set +a
+
+  local gid="${GATEWAY_ID:-}"
+  [[ -n "$gid" ]] || return 0
+
+  local version=""
+  [[ -f "$INSTALL_DIR/VERSION" ]] && version="$(head -n1 "$INSTALL_DIR/VERSION" | tr -d '\r')"
+
+  local cmd_name="${REMOTE_COMMAND:-update}"
+  local rid="${REQUEST_ID:-}"
+  local now
+  now="$(date -u +"%Y-%m-%dT%H:%M:%S.000Z")"
+
+  node -e '
+const [phase, detail, gid, cmd, rid, ver, now] = process.argv.slice(1);
+const obj = {
+  message_kind: "status",
+  phase,
+  detail,
+  gateway_id: gid,
+  command: cmd,
+  published_at: now,
+};
+if (rid) obj.request_id = rid;
+if (ver) obj.version = ver;
+process.stdout.write(JSON.stringify(obj));
+' "$phase" "$detail" "$gid" "$cmd_name" "$rid" "$version" "$now" 2>/dev/null || true
+}
+
+# 重啟類指令：先把最終 ok 落盤，腳本隨即被 restart 殺掉，
+# 改由重啟後的新行程在 MQTT 連上時補發（見 remoteUpdate.flushPendingRemoteStatus）
+write_pending_status() {
+  local detail="$1"
+  local payload
+  payload="$(status_payload "ok" "$detail")"
+  [[ -n "$payload" ]] || return 0
+  mkdir -p "$(dirname "$PENDING_STATUS_FILE")" 2>/dev/null || return 0
+  printf '%s' "$payload" >"$PENDING_STATUS_FILE" 2>/dev/null || return 0
+  chmod 644 "$PENDING_STATUS_FILE" 2>/dev/null || true
+  chown "${SERVICE_USER}:${SERVICE_USER}" "$PENDING_STATUS_FILE" 2>/dev/null || true
+  return 0
+}
+
 publish_status() {
   local phase="$1"
   local detail="$2"
@@ -90,31 +146,8 @@ publish_status() {
   local topic="${topic_tpl//\{gatewayId\}/$gid}"
   topic="${topic//\{channelId\}/$gid}"
 
-  local version=""
-  [[ -f "$INSTALL_DIR/VERSION" ]] && version="$(head -n1 "$INSTALL_DIR/VERSION" | tr -d '\r')"
-
-  local cmd_name="${REMOTE_COMMAND:-update}"
-  local rid="${REQUEST_ID:-}"
-  local now
-  now="$(date -u +"%Y-%m-%dT%H:%M:%S.000Z")"
-
   local payload
-  payload="$(
-    node -e '
-const [phase, detail, gid, cmd, rid, ver, now] = process.argv.slice(1);
-const obj = {
-  message_kind: "status",
-  phase,
-  detail,
-  gateway_id: gid,
-  command: cmd,
-  published_at: now,
-};
-if (rid) obj.request_id = rid;
-if (ver) obj.version = ver;
-process.stdout.write(JSON.stringify(obj));
-' "$phase" "$detail" "$gid" "$cmd_name" "$rid" "$version" "$now" 2>/dev/null || true
-  )"
+  payload="$(status_payload "$phase" "$detail")"
   [[ -n "$payload" ]] || return 0
 
   local -a args=(-h "$host" -p "$port" -t "$topic" -q 1 -m "$payload")
@@ -158,8 +191,9 @@ cmd_update() {
 
 cmd_restart() {
   publish_status "started" "systemctl restart"
-  systemctl restart "$SERVICE_NAME"
+  write_pending_status "restart issued"
   publish_status "ok" "restart issued"
+  systemctl restart "$SERVICE_NAME"
 }
 
 cmd_set_env() {
@@ -182,8 +216,9 @@ cmd_set_env() {
   chown "${SERVICE_USER}:${SERVICE_USER}" "$INSTALL_DIR/.env" 2>/dev/null || \
     chown "root:${SERVICE_USER}" "$INSTALL_DIR/.env" 2>/dev/null || true
   rm -f "$PENDING_CONTENT_FILE"
-  systemctl restart "$SERVICE_NAME"
+  write_pending_status "set_env + restart issued"
   publish_status "ok" "set_env + restart issued"
+  systemctl restart "$SERVICE_NAME"
 }
 
 cmd_set_identities() {
@@ -195,7 +230,7 @@ const fs = require("fs");
 const raw = fs.readFileSync(0, "utf8");
 let parsed;
 try { parsed = JSON.parse(raw); } catch (e) { process.exit(2); }
-if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) process.exit(3);
+if (!Array.isArray(parsed) || parsed.length === 0 || parsed.length > 4 || !parsed.every((r) => r && typeof r === "object" && !Array.isArray(r))) process.exit(3);
 '; then
     publish_status "error" "invalid device-identities.json"
     die "invalid device-identities.json"
@@ -212,8 +247,9 @@ if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) process.exit
   chown "${SERVICE_USER}:${SERVICE_USER}" "$INSTALL_DIR/config/device-identities.json" 2>/dev/null || \
     chown "root:${SERVICE_USER}" "$INSTALL_DIR/config/device-identities.json" 2>/dev/null || true
   rm -f "$PENDING_CONTENT_FILE"
-  systemctl restart "$SERVICE_NAME"
+  write_pending_status "set_identities + restart issued"
   publish_status "ok" "set_identities + restart issued"
+  systemctl restart "$SERVICE_NAME"
 }
 
 cmd_get_logs() {
@@ -227,8 +263,11 @@ cmd_get_logs() {
   if [[ "$lines" -gt "$MAX_LOG_LINES" ]]; then
     lines="$MAX_LOG_LINES"
   fi
-  journalctl -u "$SERVICE_NAME" -n "$lines" --no-pager 2>/dev/null || \
-    die "journalctl 失敗（服務 $SERVICE_NAME）"
+  local fetch_lines=$((lines + 50))
+  journalctl -u "$SERVICE_NAME" -n "$fetch_lines" --no-pager 2>/dev/null \
+    | { grep -Ev ' sudo\[[0-9]+\]: ' || true; } \
+    | tail -n "$lines" \
+    || die "journalctl 失敗（服務 $SERVICE_NAME）"
 }
 
 main() {
