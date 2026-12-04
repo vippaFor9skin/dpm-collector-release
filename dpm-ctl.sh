@@ -58,7 +58,13 @@ cmd_logs() {
     lines="$2"
     shift 2
   fi
-  journal_app_logs -f -n "$lines"
+  # 非 TTY（remote update）絕不 -f 跟隨，避免 finish 階段永久 hang 住 install.sh；
+  # TTY 保留即時追蹤；一律 --no-pager 避免 less 等待輸入
+  if [[ -t 1 ]]; then
+    journal_app_logs -f -n "$lines" --no-pager
+  else
+    journal_app_logs -n "$lines" --no-pager
+  fi
 }
 
 # sudo 與 clone 擁有者不同時，root 執行 git 可能觸發 safe.directory 錯誤。
